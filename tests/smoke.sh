@@ -116,14 +116,14 @@ ufw_families_partial=0
 rm -f -- "$RN_APP_DIR/.xray_ports"
 echo 'PASS: repeated UFW install performs no writes; duplicate ports and partial-family state handled'
 (
-    # shellcheck disable=SC2317 # Called indirectly from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Called indirectly from the sourced installer.
     cls() { :; }
-    # shellcheck disable=SC2317 # Called indirectly from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Called indirectly from the sourced installer.
     rn_install_dependencies() { printf 'unexpected apt\n' >> "$trace"; return 1; }
-    # shellcheck disable=SC2317 # Called indirectly from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Called indirectly from the sourced installer.
     rn_prepare_latest_xray() { printf 'unexpected download\n' >> "$trace"; return 1; }
     SSH_CONNECTION=
-    # shellcheck disable=SC2317 # Mock reached from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Mock reached from the sourced installer.
     ss() { return 0; }
     : > "$trace"
     ufw_status=inactive
@@ -190,7 +190,7 @@ echo 'PASS: inactive UFW never enables or changes packages with no confirmed SSH
 
     # Pretend the ufw package is absent until its mocked installation.
     ufw_installed=0
-    # shellcheck disable=SC2317 # Mock reached from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Mock reached from the sourced installer.
     command() {
         if [[ "$*" == '-v ufw' && "$ufw_installed" == 0 ]]; then return 1; fi
         builtin command "$@"
@@ -255,7 +255,7 @@ echo 'PASS: ACME exact, apex, single-label wildcard, deep descendant, and invali
 ss() { printf 'LISTEN 0 128 *:80 *:*\n'; }
 certbot() { printf 'unexpected certbot\n' >> "$trace"; return 1; }
 systemctl() { printf 'unexpected systemctl\n' >> "$trace"; return 1; }
-# shellcheck disable=SC2317 # Mock reached from the sourced installer.
+# shellcheck disable=SC2317,SC2329 # Mock reached from the sourced installer.
 docker() { printf 'unexpected docker\n' >> "$trace"; return 1; }
 : > "$trace"
 expect_failure rn_issue_ssl_certificates_multi node.example.co.uk <<< $'2\noperator@example.co.uk'
@@ -264,7 +264,7 @@ expect_failure rn_issue_ssl_certificates_multi node.example.co.uk <<< $'2\nopera
 echo 'PASS: occupied HTTP-01 port does not stop services'
 
 (
-    # shellcheck disable=SC2317 # Mock reached from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Mock reached from the sourced installer.
     ss() { return 0; }
     : > "$trace"
     port80_plan=$(rn_format_transport_plan 80 2053 443)
@@ -480,10 +480,10 @@ echo 'PASS: file logs, rotation config, dynamic TLS paths, wildcard alias persis
         esac
     }
     rn_check_transport_ports
-    # shellcheck disable=SC2317 # Mock reached from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Mock reached from the sourced installer.
     ss() { return 0; }
     expect_failure rn_check_transport_ports
-    # shellcheck disable=SC2317 # Mock reached from the sourced installer.
+    # shellcheck disable=SC2317,SC2329 # Mock reached from the sourced installer.
     ss() { printf '%s\n' 'users:(("nginx",pid=11,fd=10))'; }
     expect_failure rn_check_transport_ports
 )

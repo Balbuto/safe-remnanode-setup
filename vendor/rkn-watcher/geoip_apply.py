@@ -391,8 +391,8 @@ def build_hook_rules(geoip_enabled, deny_ips, deny_ports, whitelist_ips, whiteli
     protect = []
 
     # Уже установленные соединения и локальный трафик не трогаем никогда.
-    hook += ["-i", "lo", "-j", "RETURN"]
-    hook += ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]
+    hook.append(["-i", "lo", "-j", "RETURN"])
+    hook.append(["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"])
 
     if deny_ips:
         deny.append(["-m", "set", "--match-set", deny_set, "src", "-j", "DROP"])
@@ -443,7 +443,7 @@ def build_hook_rules(geoip_enabled, deny_ips, deny_ports, whitelist_ips, whiteli
 
 def render_ruleset(hook_rules, stages, jumps, chains):
     """Текст для iptables-restore: очистка управляемых цепочек + новые правила."""
-    lines = []
+    lines = ["*filter"]
     for chain in chains:
         lines.append(f":{chain} - [0:0]")
     # все управляемые цепочки очищаются всегда: иначе правила выключенной
@@ -451,13 +451,14 @@ def render_ruleset(hook_rules, stages, jumps, chains):
     for chain in chains:
         lines.append(f"-F {chain}")
     hook_chain = chains[0]
-    if hook_rules:
-        lines.append(f"-A {hook_chain} " + " ".join(hook_rules))
+    for rule in hook_rules:
+        lines.append(f"-A {hook_chain} " + " ".join(rule))
     for jump in jumps:
         lines.append(f"-A {hook_chain} " + " ".join(jump))
     for chain, rules in stages:
         for rule in rules:
             lines.append(f"-A {chain} " + " ".join(rule))
+    lines.append("COMMIT")
     return "\n".join(lines) + "\n"
 
 
@@ -467,9 +468,7 @@ def apply_ruleset(hook_rules, stages, jumps, dry_run=False):
     if dry_run:
         print("# iptables-restore <")
         print("# DECLARE")
-        print("*filter")
         print(body, end="")
-        print("COMMIT")
         return body
 
     backend = backend_args()
@@ -481,7 +480,7 @@ def apply_ruleset(hook_rules, stages, jumps, dry_run=False):
     restore = shutil.which(restore_name)
     if not restore:
         raise RuntimeError("не найден iptables-restore")
-    result = subprocess.run([restore, "-w", IPTABLES_WAIT], input=body, text=True,
+    result = subprocess.run([restore, "-w", IPTABLES_WAIT, "--noflush"], input=body, text=True,
                             capture_output=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"iptables-restore failed ({result.returncode}): {result.stderr.strip()}")
@@ -517,9 +516,7 @@ def apply_ruleset6(hook_rules, stages, jumps, dry_run=False):
     if dry_run:
         print("# ip6tables-restore <")
         print("# DECLARE")
-        print("*filter")
         print(body, end="")
-        print("COMMIT")
         return body
 
     backend = backend_args()
@@ -528,7 +525,7 @@ def apply_ruleset6(hook_rules, stages, jumps, dry_run=False):
         logging.warning("NETFILTER_BACKEND=%s, но %s не найден: используется ip6tables-restore",
                         backend[0], restore_name)
         restore_name = "ip6tables-restore"
-    result = subprocess.run([restore_name, "-w", IPTABLES_WAIT], input=body, text=True,
+    result = subprocess.run([restore_name, "-w", IPTABLES_WAIT, "--noflush"], input=body, text=True,
                             capture_output=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"ip6tables-restore failed ({result.returncode}): {result.stderr.strip()}")

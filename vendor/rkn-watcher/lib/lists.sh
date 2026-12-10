@@ -102,31 +102,29 @@ replace_ipset_from_file() {
 }
 
 fetch_url() {
-    local url=$1 out=$2
-    local hint=""
-    # Условный GET: если источник не изменился, curl вернёт 304 и файл не тронется.
-    if [[ -f "$out" ]]; then
-        hint=$(mktemp)
-        curl -fsS -w '%{http_code}' -z "$out" --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
-            -o "$out.new" "$url" > "$hint" 2>/dev/null || {
-            local code
-            code=$(cat "$hint" 2>/dev/null || echo 000)
-            rm -f "$hint" "$out.new"
-            if [[ "$code" == "304" ]]; then
-                return 0
-            fi
-            printf 'HTTP %s' "$code" >> "${out}.err"
-            return 1
-        }
-        rm -f "$hint"
-        if [[ -s "$out.new" ]]; then
-            mv "$out.new" "$out"
-        else
-            rm -f "$out.new"
-        fi
+    local url=$1 out=$2 code
+    local -a cache=()
+    if [[ -s "$out" ]]; then
+        cache=(-z "$out")
+    fi
+
+    if ! code=$(curl -fsSL "${cache[@]}" --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
+        -o "$out.new" -w '%{http_code}' "$url" 2>/dev/null); then
+        rm -f -- "$out.new"
+        printf 'HTTP %s\n' "${code:-000}" > "${out}.err"
+        return 1
+    fi
+    if [[ "$code" == "304" && -s "$out" ]]; then
+        rm -f -- "$out.new" "${out}.err"
         return 0
     fi
-    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 "$url" -o "$out"
+    if [[ ! -s "$out.new" ]]; then
+        rm -f -- "$out.new"
+        printf 'HTTP %s: empty response\n' "$code" > "${out}.err"
+        return 1
+    fi
+    mv -- "$out.new" "$out" || return 1
+    rm -f -- "${out}.err"
 }
 
 # Защита от «схлопывания» источника: слишком маленький или подозрительно
@@ -163,7 +161,6 @@ update_tspublock_list() {
     raw="$LIST_CACHE_DIR/tspu.raw"
     v4=$(mktemp)
     ensure_dirs
-    : > "$raw"
 
     if ! fetch_url "$TSPU_URL" "$raw"; then
         local err=""
@@ -210,7 +207,6 @@ update_govips_list() {
     raw="$LIST_CACHE_DIR/gov.raw"
     v4=$(mktemp)
     ensure_dirs
-    : > "$raw"
 
     if ! fetch_url "$GOV_URL" "$raw"; then
         local err=""

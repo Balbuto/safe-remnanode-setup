@@ -5,10 +5,12 @@ import hashlib
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 from build_standalone import RKN_EXECUTABLES, VENDOR, VENDOR_FILES, manifest_bytes
 
+VENDOR_PATCH = pathlib.Path(__file__).with_name('rkn-watcher-fixes.patch').resolve()
 REVISION = '3c88c27a65181a93921a21b2d8a28f2292df1e03'
 ADAPTATIONS = {
     'lib/config.sh': (
@@ -25,7 +27,7 @@ ADAPTATIONS = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('upstream_clone', type=pathlib.Path)
-    parser.add_argument('--check', action='store_true', help='do not write; compare vendor/ to the pinned source with the two adaptations')
+    parser.add_argument('--check', action='store_true', help='do not write; compare vendor/ to the pinned source with local patches')
     args = parser.parse_args()
 
     def git_file(name):
@@ -40,6 +42,15 @@ def main():
         if files[name].count(old) != 1:
             raise SystemExit(f'expected adaptation not found exactly once: {name}')
         files[name] = files[name].replace(old, new, 1)
+    # Apply the runtime fixes to the verified upstream sources before writing vendor/.
+    with tempfile.TemporaryDirectory() as directory:
+        stage = pathlib.Path(directory)
+        for name, data in files.items():
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        subprocess.run(['git', 'apply', '-p3', str(VENDOR_PATCH)], cwd=stage, check=True)
+        files = {name: (stage / name).read_bytes() for name in files}
     files['UPSTREAM_COMMIT'] = (REVISION + '\n').encode('ascii')
     files['SHA256SUMS'] = manifest_bytes(files)
     for name, data in files.items():

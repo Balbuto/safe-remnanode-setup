@@ -1,0 +1,152 @@
+diff --git a/vendor/rkn-watcher/geoip_apply.py b/vendor/rkn-watcher/geoip_apply.py
+index 2458059..4bd0892 100644
+--- a/vendor/rkn-watcher/geoip_apply.py
++++ b/vendor/rkn-watcher/geoip_apply.py
+@@ -391,8 +391,8 @@ def build_hook_rules(geoip_enabled, deny_ips, deny_ports, whitelist_ips, whiteli
+     protect = []
+
+     # Уже установленные соединения и локальный трафик не трогаем никогда.
+-    hook += ["-i", "lo", "-j", "RETURN"]
+-    hook += ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]
++    hook.append(["-i", "lo", "-j", "RETURN"])
++    hook.append(["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"])
+
+     if deny_ips:
+         deny.append(["-m", "set", "--match-set", deny_set, "src", "-j", "DROP"])
+@@ -443,7 +443,7 @@ def build_hook_rules(geoip_enabled, deny_ips, deny_ports, whitelist_ips, whiteli
+
+ def render_ruleset(hook_rules, stages, jumps, chains):
+     """Текст для iptables-restore: очистка управляемых цепочек + новые правила."""
+-    lines = []
++    lines = ["*filter"]
+     for chain in chains:
+         lines.append(f":{chain} - [0:0]")
+     # все управляемые цепочки очищаются всегда: иначе правила выключенной
+@@ -451,13 +451,14 @@ def render_ruleset(hook_rules, stages, jumps, chains):
+     for chain in chains:
+         lines.append(f"-F {chain}")
+     hook_chain = chains[0]
+-    if hook_rules:
+-        lines.append(f"-A {hook_chain} " + " ".join(hook_rules))
++    for rule in hook_rules:
++        lines.append(f"-A {hook_chain} " + " ".join(rule))
+     for jump in jumps:
+         lines.append(f"-A {hook_chain} " + " ".join(jump))
+     for chain, rules in stages:
+         for rule in rules:
+             lines.append(f"-A {chain} " + " ".join(rule))
++    lines.append("COMMIT")
+     return "\n".join(lines) + "\n"
+
+
+@@ -467,9 +468,7 @@ def apply_ruleset(hook_rules, stages, jumps, dry_run=False):
+     if dry_run:
+         print("# iptables-restore <")
+         print("# DECLARE")
+-        print("*filter")
+         print(body, end="")
+-        print("COMMIT")
+         return body
+
+     backend = backend_args()
+@@ -481,7 +480,7 @@ def apply_ruleset(hook_rules, stages, jumps, dry_run=False):
+     restore = shutil.which(restore_name)
+     if not restore:
+         raise RuntimeError("не найден iptables-restore")
+-    result = subprocess.run([restore, "-w", IPTABLES_WAIT], input=body, text=True,
++    result = subprocess.run([restore, "-w", IPTABLES_WAIT, "--noflush"], input=body, text=True,
+                             capture_output=True, check=False)
+     if result.returncode != 0:
+         raise RuntimeError(f"iptables-restore failed ({result.returncode}): {result.stderr.strip()}")
+@@ -517,9 +516,7 @@ def apply_ruleset6(hook_rules, stages, jumps, dry_run=False):
+     if dry_run:
+         print("# ip6tables-restore <")
+         print("# DECLARE")
+-        print("*filter")
+         print(body, end="")
+-        print("COMMIT")
+         return body
+
+     backend = backend_args()
+@@ -528,7 +525,7 @@ def apply_ruleset6(hook_rules, stages, jumps, dry_run=False):
+         logging.warning("NETFILTER_BACKEND=%s, но %s не найден: используется ip6tables-restore",
+                         backend[0], restore_name)
+         restore_name = "ip6tables-restore"
+-    result = subprocess.run([restore_name, "-w", IPTABLES_WAIT], input=body, text=True,
++    result = subprocess.run([restore_name, "-w", IPTABLES_WAIT, "--noflush"], input=body, text=True,
+                             capture_output=True, check=False)
+     if result.returncode != 0:
+         raise RuntimeError(f"ip6tables-restore failed ({result.returncode}): {result.stderr.strip()}")
+diff --git a/vendor/rkn-watcher/lib/lists.sh b/vendor/rkn-watcher/lib/lists.sh
+index 8c96d3b..22e8077 100644
+--- a/vendor/rkn-watcher/lib/lists.sh
++++ b/vendor/rkn-watcher/lib/lists.sh
+@@ -102,31 +102,29 @@ replace_ipset_from_file() {
+ }
+
+ fetch_url() {
+-    local url=$1 out=$2
+-    local hint=""
+-    # Условный GET: если источник не изменился, curl вернёт 304 и файл не тронется.
+-    if [[ -f "$out" ]]; then
+-        hint=$(mktemp)
+-        curl -fsS -w '%{http_code}' -z "$out" --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
+-            -o "$out.new" "$url" > "$hint" 2>/dev/null || {
+-            local code
+-            code=$(cat "$hint" 2>/dev/null || echo 000)
+-            rm -f "$hint" "$out.new"
+-            if [[ "$code" == "304" ]]; then
+-                return 0
+-            fi
+-            printf 'HTTP %s' "$code" >> "${out}.err"
+-            return 1
+-        }
+-        rm -f "$hint"
+-        if [[ -s "$out.new" ]]; then
+-            mv "$out.new" "$out"
+-        else
+-            rm -f "$out.new"
+-        fi
++    local url=$1 out=$2 code
++    local -a cache=()
++    if [[ -s "$out" ]]; then
++        cache=(-z "$out")
++    fi
++
++    if ! code=$(curl -fsSL "${cache[@]}" --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
++        -o "$out.new" -w '%{http_code}' "$url" 2>/dev/null); then
++        rm -f -- "$out.new"
++        printf 'HTTP %s\n' "${code:-000}" > "${out}.err"
++        return 1
++    fi
++    if [[ "$code" == "304" && -s "$out" ]]; then
++        rm -f -- "$out.new" "${out}.err"
+         return 0
+     fi
+-    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 "$url" -o "$out"
++    if [[ ! -s "$out.new" ]]; then
++        rm -f -- "$out.new"
++        printf 'HTTP %s: empty response\n' "$code" > "${out}.err"
++        return 1
++    fi
++    mv -- "$out.new" "$out" || return 1
++    rm -f -- "${out}.err"
+ }
+
+ # Защита от «схлопывания» источника: слишком маленький или подозрительно
+@@ -163,7 +161,6 @@ update_tspublock_list() {
+     raw="$LIST_CACHE_DIR/tspu.raw"
+     v4=$(mktemp)
+     ensure_dirs
+-    : > "$raw"
+
+     if ! fetch_url "$TSPU_URL" "$raw"; then
+         local err=""
+@@ -210,7 +207,6 @@ update_govips_list() {
+     raw="$LIST_CACHE_DIR/gov.raw"
+     v4=$(mktemp)
+     ensure_dirs
+-    : > "$raw"
+
+     if ! fetch_url "$GOV_URL" "$raw"; then
+         local err=""
