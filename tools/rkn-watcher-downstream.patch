@@ -1,0 +1,517 @@
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-3.2.1
++3.2.2
+--- a/geoip_apply.py
++++ b/geoip_apply.py
+@@ -48,7 +48,7 @@
+ # IPv6-стадии живут в отдельной цепочке ip6tables с тем же именем хука
+ HOOK_CHAIN6 = "RKN_GEOIP_HOOK6"
+ MANAGED_CHAINS = (HOOK_CHAIN, DENY_CHAIN, ACTION_CHAIN, PROTECT_CHAIN)
+-MANAGED_CHAINS6 = (HOOK_CHAIN6,)
++MANAGED_CHAINS6 = (HOOK_CHAIN6, DENY_CHAIN, ACTION_CHAIN, PROTECT_CHAIN)
+ 
+ IPTABLES_WAIT = "5"
+ MULTIPORT_CHUNK = 15
+@@ -301,28 +301,34 @@
+     return aliases[policy]
+ 
+ 
+-def fetch_country_entries(country_code: str):
++def fetch_country_entries(country_code: str, version: int = 4):
++    if version not in (4, 6):
++        raise ConfigError(f"country {country_code}: неподдерживаемая версия IP {version}")
+     os.makedirs(CACHE_DIR, exist_ok=True)
+-    cache_path = os.path.join(CACHE_DIR, f"{country_code.lower()}.zone")
++    suffix = "" if version == 4 else "-ipv6"
++    cache_path = os.path.join(CACHE_DIR, f"{country_code.lower()}{suffix}.zone")
+     now = time.time()
+     content = None
+     if os.path.exists(cache_path) and now - os.path.getmtime(cache_path) < COUNTRY_CACHE_TTL:
+         with open(cache_path, "r", encoding="utf-8") as fh:
+             content = fh.read()
+     else:
+-        url = f"https://www.ipdeny.com/ipblocks/data/aggregated/{country_code.lower()}-aggregated.zone"
++        if version == 4:
++            url = f"https://www.ipdeny.com/ipblocks/data/aggregated/{country_code.lower()}-aggregated.zone"
++        else:
++            url = f"https://www.ipdeny.com/ipv6/ipaddresses/aggregated/{country_code.lower()}-aggregated.zone"
+         try:
+             with urllib.request.urlopen(url, timeout=30) as response:
+                 content = response.read().decode("utf-8")
+             with open(cache_path, "w", encoding="utf-8") as fh:
+                 fh.write(content)
+         except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError) as exc:
+-            logging.warning("country %s: download failed (%s), trying cache", country_code, exc)
++            logging.warning("country %s IPv%s: download failed (%s), trying cache", country_code, version, exc)
+             if os.path.exists(cache_path):
+                 with open(cache_path, "r", encoding="utf-8") as fh:
+                     content = fh.read()
+             else:
+-                raise ConfigError(f"country {country_code}: источник недоступен и кэша нет") from exc
++                raise ConfigError(f"country {country_code} IPv{version}: источник недоступен и кэша нет") from exc
+     entries = set()
+     for raw_line in content.splitlines():
+         line = raw_line.strip()
+@@ -332,24 +338,26 @@
+             network = ipaddress.ip_network(line, strict=False)
+         except ValueError:
+             continue
+-        if network.version == 4:
++        if network.version == version:
+             entries.add(str(network))
+-    if not entries:
++    # IPdeny may legitimately have no IPv6 allocation for a country. An empty
++    # IPv6 allow-set is then fail-closed by the GeoIP chain; IPv4 stays required.
++    if version == 4 and not entries:
+         raise ConfigError(f"country {country_code}: в источнике нет IPv4-сетей")
+     return sorted(entries)
+ 
+ 
+-def build_country_set(country_codes):
++def build_country_set(country_codes, version: int = 4):
+     entries = set()
+     failed = []
+     for code in country_codes:
+         try:
+-            entries.update(fetch_country_entries(code))
++            entries.update(fetch_country_entries(code, version=version))
+         except ConfigError as exc:
+             failed.append(str(exc))
+     if failed:
+         # Отсутствие страны в наборе = её трафик будет заблокирован, поэтому
+-        # это ошибка, а не предупреждение, если allow-list вообще используется.
++        # загрузка должна завершиться ошибкой, а не применить частичный allow-set.
+         raise ConfigError("; ".join(failed))
+     return sorted(entries)
+ 
+@@ -382,8 +390,8 @@
+     """Собирает правила стадий независимо друг от друга.
+ 
+     * deny (IP и порты) работает всегда и не зависит от FILTER_PORTS;
+-    * GeoIP применяется к портам FILTER_PORTS (geoip_only) либо ко всем (all);
+-    * strict дополнительно закрывает всё, что не перечислено в FILTER_PORTS.
++    * GeoIP применяется к TCP/UDP-портам FILTER_PORTS (geoip_only) либо ко всем (all);
++    * strict пропускает только TCP/UDP-порты из FILTER_PORTS, остальной новый входящий трафик блокируется.
+     """
+     hook = []
+     deny = []
+@@ -396,18 +404,20 @@
+ 
+     if deny_ips:
+         deny.append(["-m", "set", "--match-set", deny_set, "src", "-j", "DROP"])
+-    for chunk in chunked(deny_ports):
+-        deny.append(["-p", "tcp", "-m", "multiport", "--dports",
+-                     ",".join(str(p) for p in chunk), "-j", "DROP"])
++    for proto in ("tcp", "udp"):
++        for chunk in chunked(deny_ports):
++            deny.append(["-p", proto, "-m", "multiport", "--dports",
++                         ",".join(str(p) for p in chunk), "-j", "DROP"])
+     if deny:
+         deny.append(["-j", "RETURN"])
+ 
+     if geoip_enabled:
+         if whitelist_ips:
+             geoip.append(["-m", "set", "--match-set", allow_set, "src", "-j", "RETURN"])
+-        for chunk in chunked(whitelist_ports):
+-            geoip.append(["-p", "tcp", "-m", "multiport", "--dports",
+-                          ",".join(str(p) for p in chunk), "-j", "RETURN"])
++        for proto in ("tcp", "udp"):
++            for chunk in chunked(whitelist_ports):
++                geoip.append(["-p", proto, "-m", "multiport", "--dports",
++                              ",".join(str(p) for p in chunk), "-j", "RETURN"])
+         if countries:
+             geoip.append(["-m", "set", "--match-set", country_set, "src", "-j", "RETURN"])
+             geoip.append(["-j", "DROP"])
+@@ -426,16 +436,17 @@
+         if filter_ports == "all":
+             jumps.append(["-m", "comment", "--comment", "rkn-watcher-geoip", "-j", ACTION_CHAIN])
+         else:
+-            for jump in chunked_jumps(filter_ports, ACTION_CHAIN):
+-                jumps.append(["-m", "comment", "--comment", "rkn-watcher-geoip"] + jump)
++            for proto in ("tcp", "udp"):
++                for jump in chunked_jumps(filter_ports, ACTION_CHAIN, proto=proto):
++                    jumps.append(["-m", "comment", "--comment", "rkn-watcher-geoip"] + jump)
+         stages.append((ACTION_CHAIN, geoip))
+ 
+     if port_policy == "strict" and filter_ports != "all":
+         protect += _port_jumps(filter_ports, "RETURN") + _port_jumps(filter_ports, "RETURN", proto="udp")
+         protect.append(["-j", "DROP"])
+-        for port in filter_ports:
+-            jumps.append(["-m", "comment", "--comment", "rkn-watcher-strict",
+-                          "-p", "tcp", "--dport", str(port), "-j", PROTECT_CHAIN])
++        # The final guard must see every new inbound packet, not only the ports
++        # that it is meant to allow. Earlier deny/GeoIP stages have first refusal.
++        jumps.append(["-m", "comment", "--comment", "rkn-watcher-strict", "-j", PROTECT_CHAIN])
+         stages.append((PROTECT_CHAIN, protect))
+ 
+     return hook, stages, jumps
+@@ -573,11 +584,10 @@
+         logging.warning(warning)
+         print(warning, file=sys.stderr)
+ 
+-    country_entries = build_country_set(countries) if (enabled and countries) else []
+-    country_entries6 = [e for e in country_entries if ":" in e]
+-    country_entries4 = [e for e in country_entries if ":" not in e]
+-
+     has_ip6 = bool(shutil.which("ip6tables") and shutil.which("ip6tables-restore"))
++    country_entries4 = build_country_set(countries, version=4) if (enabled and countries) else []
++    country_entries6 = build_country_set(countries, version=6) \
++        if (enabled and countries and has_ip6) else []
+ 
+     if not dry_run:
+         replace_set(ALLOW_IP_SET, whitelist_ips, set_type="hash:net", maxelem=65536,
+@@ -607,7 +617,7 @@
+ 
+     # IPv6-стадии нужны всегда, когда есть чем управлять: allow/deny для v6,
+     # страновой фильтр для v6 или strict-политика на портах
+-    if has_ip6 and (whitelist_ips6 or blacklist_ips6 or (enabled and country_entries6)
++    if has_ip6 and (whitelist_ips6 or blacklist_ips6 or (enabled and countries)
+                     or port_policy == "strict"):
+         hook6, stages6, jumps6 = build_hook_rules(
+             enabled, blacklist_ips6, blacklist_ports, whitelist_ips6, whitelist_ports,
+@@ -638,10 +648,11 @@
+         print(f"=== {chain} ===")
+         print(result.stdout if result.returncode == 0 else "chain absent")
+     if shutil.which("ip6tables"):
+-        result = subprocess.run(["ip6tables", "-w", IPTABLES_WAIT, "-L", HOOK_CHAIN6, "-v", "-n"],
+-                                text=True, capture_output=True, check=False)
+-        print(f"=== {HOOK_CHAIN6} ===")
+-        print(result.stdout if result.returncode == 0 else "chain absent")
++        for chain in MANAGED_CHAINS6:
++            result = subprocess.run(["ip6tables", "-w", IPTABLES_WAIT, "-L", chain, "-v", "-n"],
++                                    text=True, capture_output=True, check=False)
++            print(f"=== {chain} ===")
++            print(result.stdout if result.returncode == 0 else "chain absent")
+     for set_name in (ALLOW_IP_SET, DENY_IP_SET, COUNTRY_SET, HOOK_CHAIN6,
+                      ALLOW_IP_SET6, DENY_IP_SET6, COUNTRY_SET6):
+         result = run(["ipset", "list", set_name], check=False, capture=True)
+--- a/installer.sh
++++ b/installer.sh
+@@ -12,8 +12,9 @@
+ 
+ REQUIRED_PACKAGES=(iptables ipset nftables curl ca-certificates python3 util-linux)
+ MANAGED_IPSETS=(TSPUIPS GOVIPS GEOIP_ALLOW_IPS GEOIP_DENY_IPS GEOIP_COUNTRIES_ALLOW)
+-MANAGED_CHAINS=(TSPUBLOCK GOVBLOCK GEOIP_DROP RKN_GEOIP_HOOK RKN_DENY RKN_PROTECT TSPUBLOCK6 GOVBLOCK6)
+-MANAGED_IPSETS_V6=(TSPUIPS6 GOVIPS6)
++MANAGED_IPSETS_V6=(TSPUIPS6 GOVIPS6 GEOIP_ALLOW_IPS6 GEOIP_DENY_IPS6 GEOIP_COUNTRIES_ALLOW6)
++MANAGED_CHAINS=(TSPUBLOCK GOVBLOCK GEOIP_DROP RKN_GEOIP_HOOK RKN_DENY RKN_PROTECT)
++MANAGED_CHAINS_V6=(TSPUBLOCK6 GOVBLOCK6 RKN_GEOIP_HOOK6 GEOIP_DROP RKN_DENY RKN_PROTECT)
+ IPT_WAIT="5"
+ 
+ RED='\033[0;31m'
+@@ -308,15 +309,24 @@
+     info "Выполняю аварийную очистку управляемых изменений..."
+ 
+     local l3 chain cmd
++    local -a chains=()
+     for l3 in 4 6; do
+-        cmd=iptables
+-        [[ "$l3" == "6" ]] && { command -v ip6tables >/dev/null 2>&1 || continue; cmd=ip6tables; }
+-        remove_rule_all "$l3" INPUT -j TSPUBLOCK || true
+-        remove_rule_all "$l3" INPUT -j GOVBLOCK || true
+-        remove_rule_all "$l3" INPUT -j TSPUBLOCK6 || true
+-        remove_rule_all "$l3" INPUT -j GOVBLOCK6 || true
+-        remove_rule_all "$l3" INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK || true
+-        for chain in "${MANAGED_CHAINS[@]}"; do
++        if [[ "$l3" == "6" ]]; then
++            command -v ip6tables >/dev/null 2>&1 || continue
++            cmd=ip6tables
++            chains=("${MANAGED_CHAINS_V6[@]}")
++            remove_rule_all 6 INPUT -j TSPUBLOCK6 || true
++            remove_rule_all 6 INPUT -j GOVBLOCK6 || true
++            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK6 || true
++            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK || true
++        else
++            cmd=iptables
++            chains=("${MANAGED_CHAINS[@]}")
++            remove_rule_all 4 INPUT -j TSPUBLOCK || true
++            remove_rule_all 4 INPUT -j GOVBLOCK || true
++            remove_rule_all 4 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK || true
++        fi
++        for chain in "${chains[@]}"; do
+             "$cmd" -w "$IPT_WAIT" -F "$chain" >/dev/null 2>&1 || true
+             "$cmd" -w "$IPT_WAIT" -X "$chain" >/dev/null 2>&1 || true
+         done
+--- a/lib/config.sh
++++ b/lib/config.sh
+@@ -3,7 +3,7 @@
+ # Подключается первым: остальные модули рассчитывают на эти переменные.
+ # shellcheck disable=SC2034  # значения используются модулями, подключаемыми динамически
+ 
+-VERSION="3.2.1"
++VERSION="3.2.2"
+ APP_NAME="RKN Watcher"
+ 
+ 
+@@ -28,6 +28,7 @@
+ BLACKLIST_FILE="$CONFIG_DIR/blacklist.json"
+ IPSET_STATE_FILE="$STATE_DIR/ipset.conf"
+ UPDATE_LOCK_FILE="$LOCK_DIR/update.lock"
++SNAPSHOT_LOCK_FILE="$LOCK_DIR/snapshot.lock"
+ SETTINGS_LOCK_FILE="$LOCK_DIR/settings.lock"
+ UPDATE_LOG="$LOG_DIR/update.log"
+ ACTION_LOG="$LOG_DIR/actions.log"
+@@ -58,7 +59,7 @@
+ MANAGED_IPSETS=(TSPUIPS GOVIPS GEOIP_ALLOW_IPS GEOIP_DENY_IPS GEOIP_COUNTRIES_ALLOW)
+ MANAGED_IPSETS_V6=(TSPUIPS6 GOVIPS6 GEOIP_ALLOW_IPS6 GEOIP_DENY_IPS6 GEOIP_COUNTRIES_ALLOW6)
+ MANAGED_CHAINS=(TSPUBLOCK GOVBLOCK GEOIP_DROP RKN_GEOIP_HOOK RKN_DENY RKN_PROTECT)
+-MANAGED_CHAINS_V6=(TSPUBLOCK6 GOVBLOCK6 RKN_GEOIP_HOOK6)
++MANAGED_CHAINS_V6=(TSPUBLOCK6 GOVBLOCK6 RKN_GEOIP_HOOK6 GEOIP_DROP RKN_DENY RKN_PROTECT)
+ SNAPSHOT_MAX_AGE_DAYS=30
+ 
+ 
+--- a/lib/lists.sh
++++ b/lib/lists.sh
+@@ -102,31 +102,35 @@
+ }
+ 
+ fetch_url() {
+-    local url=$1 out=$2
+-    local hint=""
+-    # Условный GET: если источник не изменился, curl вернёт 304 и файл не тронется.
+-    if [[ -f "$out" ]]; then
+-        hint=$(mktemp)
+-        curl -fsS -w '%{http_code}' -z "$out" --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
+-            -o "$out.new" "$url" > "$hint" 2>/dev/null || {
+-            local code
+-            code=$(cat "$hint" 2>/dev/null || echo 000)
+-            rm -f "$hint" "$out.new"
+-            if [[ "$code" == "304" ]]; then
++    local url=$1 out=$2 tmp code
++    # Download to a sibling temp file: failures and empty/304 bodies must never
++    # truncate the last known-good cache. -L is required for the configured TSPU URL.
++    tmp=$(mktemp "${out}.new.XXXXXX") || return 1
++    if code=$(curl -fsSL -w '%{http_code}' --connect-timeout 10 --max-time 60 \
++        --retry 3 --retry-delay 2 -o "$tmp" "$url" 2>/dev/null); then
++        if [[ "$code" == "304" && -s "$out" ]]; then
++            rm -f -- "$tmp" "${out}.err"
++            return 0
++        fi
++        if [[ "$code" =~ ^2[0-9]{2}$ && -s "$tmp" ]]; then
++            if mv -f -- "$tmp" "$out"; then
++                rm -f -- "${out}.err"
+                 return 0
+             fi
+-            printf 'HTTP %s' "$code" >> "${out}.err"
+-            return 1
+-        }
+-        rm -f "$hint"
+-        if [[ -s "$out.new" ]]; then
+-            mv "$out.new" "$out"
++            code="${code:-000} (cache replace failed)"
+         else
+-            rm -f "$out.new"
++            code="${code:-000} (empty or unsuccessful response)"
+         fi
+-        return 0
+-    fi
+-    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 "$url" -o "$out"
++    else
++        if [[ "${code:-}" == "304" && -s "$out" ]]; then
++            rm -f -- "$tmp" "${out}.err"
++            return 0
++        fi
++        code=${code:-000}
++    fi
++    rm -f -- "$tmp"
++    printf 'HTTP %s\n' "$code" > "${out}.err"
++    return 1
+ }
+ 
+ # Защита от «схлопывания» источника: слишком маленький или подозрительно
+@@ -159,11 +163,10 @@
+ }
+ 
+ update_tspublock_list() {
+-    local raw v4 count6 sanity
++    local raw v4 count count6 sanity
+     raw="$LIST_CACHE_DIR/tspu.raw"
+     v4=$(mktemp)
+     ensure_dirs
+-    : > "$raw"
+ 
+     if ! fetch_url "$TSPU_URL" "$raw"; then
+         local err=""
+@@ -180,11 +183,7 @@
+     fi
+ 
+     sanitize_tspu_file "$raw" "$v4"
+-    if ! count=$(replace_ipset_from_file TSPUIPS hash:net 2000000 "$v4"); then
+-        rm -f "$v4" "${v4}.v6"
+-        return 1
+-    fi
+-
++    count=$(awk 'END {print NR + 0}' "$v4")
+     sanity=$(list_is_sane TSPUIPS "$count" "$STATE_DIR/tspu_count.txt") || {
+         log_update "ERROR: TSPUBLOCK sanity check failed ($sanity): new=$count old=$(cat "$STATE_DIR/tspu_count.txt" 2>/dev/null || echo 0)"
+         error "TSPUBLOCK: список изменился подозрительно (новых записей $count). Старый набор сохранён."
+@@ -192,6 +191,10 @@
+         rm -f "$v4" "${v4}.v6"
+         return 1
+     }
++    if ! count=$(replace_ipset_from_file TSPUIPS hash:net 2000000 "$v4"); then
++        rm -f "$v4" "${v4}.v6"
++        return 1
++    fi
+ 
+     count6=0
+     if [[ -s "${v4}.v6" ]] && has_ip6tables; then
+@@ -210,7 +213,6 @@
+     raw="$LIST_CACHE_DIR/gov.raw"
+     v4=$(mktemp)
+     ensure_dirs
+-    : > "$raw"
+ 
+     if ! fetch_url "$GOV_URL" "$raw"; then
+         local err=""
+@@ -227,17 +229,17 @@
+     fi
+ 
+     sanitize_gov_file "$raw" "$v4"
+-    if ! count=$(replace_ipset_from_file GOVIPS hash:net 2000000 "$v4"); then
+-        rm -f "$v4" "${v4}.v6"
+-        return 1
+-    fi
+-
++    count=$(awk 'END {print NR + 0}' "$v4")
+     sanity=$(list_is_sane GOVIPS "$count" "$STATE_DIR/gov_count.txt") || {
+         log_update "ERROR: GOVIPS sanity check failed ($sanity): new=$count old=$(cat "$STATE_DIR/gov_count.txt" 2>/dev/null || echo 0)"
+         error "GOVIPS: список изменился подозрительно (новых записей $count). Старый набор сохранён."
+         rm -f "$v4" "${v4}.v6"
+         return 1
+     }
++    if ! count=$(replace_ipset_from_file GOVIPS hash:net 2000000 "$v4"); then
++        rm -f "$v4" "${v4}.v6"
++        return 1
++    fi
+ 
+     count6=0
+     if [[ -s "${v4}.v6" ]] && has_ip6tables; then
+--- a/lib/services.sh
++++ b/lib/services.sh
+@@ -234,17 +234,26 @@
+ }
+ 
+ remove_managed_firewall() {
+-    local l3 chain set_name
++    local l3 chain set_name cmd
++    local -a chains=()
+     for l3 in 4 6; do
+-        [[ "$l3" == "6" ]] && ! has_ip6tables && continue
+-        remove_rule_all "$l3" INPUT -j TSPUBLOCK
+-        remove_rule_all "$l3" INPUT -j GOVBLOCK
+-        remove_rule_all "$l3" INPUT -j TSPUBLOCK6
+-        remove_rule_all "$l3" INPUT -j GOVBLOCK6
+-        remove_rule_all "$l3" INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK
+-        for chain in "${MANAGED_CHAINS[@]}" TSPUBLOCK6 GOVBLOCK6; do
+-            local cmd
+-            case "$l3" in 6) cmd=ipt6 ;; *) cmd=ipt ;; esac
++        if [[ "$l3" == "6" ]]; then
++            has_ip6tables || continue
++            cmd=ipt6
++            chains=("${MANAGED_CHAINS_V6[@]}")
++            remove_rule_all 6 INPUT -j TSPUBLOCK6
++            remove_rule_all 6 INPUT -j GOVBLOCK6
++            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK6
++            # Remove the pre-fix target too, but only when it carries our marker.
++            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK
++        else
++            cmd=ipt
++            chains=("${MANAGED_CHAINS[@]}")
++            remove_rule_all 4 INPUT -j TSPUBLOCK
++            remove_rule_all 4 INPUT -j GOVBLOCK
++            remove_rule_all 4 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK
++        fi
++        for chain in "${chains[@]}"; do
+             "$cmd" -F "$chain" >/dev/null 2>&1 || true
+             "$cmd" -X "$chain" >/dev/null 2>&1 || true
+         done
+--- a/lib/snapshots.sh
++++ b/lib/snapshots.sh
+@@ -1,21 +1,76 @@
+ #!/usr/bin/env bash
+ # Снапшоты правил и ipset, откат, ротация по возрасту и количеству.
+ 
+-snapshot_state() {
+-    ensure_dirs
+-    local stamp dir
++_snapshot_state_locked() {
++    ensure_dirs || { error "Не удалось подготовить каталог снимков"; return 1; }
++    local stamp dir tmp last_tmp save_tool
+     stamp=$(date '+%Y%m%d-%H%M%S')
++    [[ "$stamp" =~ ^[0-9]{8}-[0-9]{6}$ ]] || { error "Не удалось получить метку снимка"; return 1; }
+     dir="$SNAPSHOT_DIR/$stamp"
+-    mkdir -p "$dir"
+-    "$(_netfilter_tool iptables -save)" > "$dir/rules.v4" 2>/dev/null || true
++    # Snapshot names are public CLI identifiers with one-second precision.
++    # Serialize writers and wait for the next second rather than overwrite a snapshot.
++    while [[ -e "$dir" ]]; do
++        sleep 1
++        stamp=$(date '+%Y%m%d-%H%M%S')
++        dir="$SNAPSHOT_DIR/$stamp"
++    done
++    tmp=$(mktemp -d "$SNAPSHOT_DIR/.${stamp}.XXXXXX") || {
++        error "Не удалось создать временный каталог снимка"
++        return 1
++    }
++    last_tmp=$(mktemp "$SNAPSHOT_DIR/.LAST.XXXXXX") || {
++        rm -rf -- "$tmp"
++        error "Не удалось подготовить указатель последнего снимка"
++        return 1
++    }
++    printf '%s\n' "$stamp" > "$last_tmp" || {
++        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
++        error "Не удалось записать метку снимка"
++        return 1
++    }
++
++    save_tool=$(_netfilter_tool iptables -save) || save_tool=""
++    if [[ -z "$save_tool" ]] || ! "$save_tool" > "$tmp/rules.v4" 2>/dev/null || [[ ! -s "$tmp/rules.v4" ]]; then
++        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
++        log_action "snapshot failed: IPv4 rules save"
++        error "Не удалось сохранить IPv4-правила; снимок не создан"
++        return 1
++    fi
+     if has_ip6tables; then
+-        "$(_netfilter_tool ip6tables -save)" > "$dir/rules.v6" 2>/dev/null || true
++        save_tool=$(_netfilter_tool ip6tables -save) || save_tool=""
++        if [[ -z "$save_tool" ]] || ! "$save_tool" > "$tmp/rules.v6" 2>/dev/null || [[ ! -s "$tmp/rules.v6" ]]; then
++            rm -rf -- "$tmp"; rm -f -- "$last_tmp"
++            log_action "snapshot failed: IPv6 rules save"
++            error "Не удалось сохранить IPv6-правила; снимок не создан"
++            return 1
++        fi
+     fi
+-    ipset save > "$dir/sets" 2>/dev/null || true
+-    printf '%s\n' "$stamp" > "$SNAPSHOT_DIR/LAST"
++    if ! ipset save > "$tmp/sets" 2>/dev/null; then
++        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
++        log_action "snapshot failed: ipset save"
++        error "Не удалось сохранить ipset; снимок не создан"
++        return 1
++    fi
++
++    if ! mv -T -- "$tmp" "$dir"; then
++        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
++        log_action "snapshot failed: publish"
++        error "Не удалось опубликовать снимок"
++        return 1
++    fi
++    if ! mv -f -- "$last_tmp" "$SNAPSHOT_DIR/LAST"; then
++        rm -f -- "$last_tmp"
++        log_action "snapshot created without LAST update: $stamp"
++        error "Снимок создан ($stamp), но не удалось обновить LAST"
++        return 1
++    fi
+     _prune_snapshots
+     log_action "snapshot created: $stamp"
+     printf '%s\n' "$stamp"
++}
++
++snapshot_state() {
++    with_lock "$SNAPSHOT_LOCK_FILE" _snapshot_state_locked
+ }
+ 
+ # Сколько последних снапшотов хранить и сколько дней держать остальные.
