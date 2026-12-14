@@ -12,8 +12,9 @@ PKG_MANIFEST="$STATE_DIR/installer-packages.txt"
 
 REQUIRED_PACKAGES=(iptables ipset nftables curl ca-certificates python3 util-linux)
 MANAGED_IPSETS=(TSPUIPS GOVIPS GEOIP_ALLOW_IPS GEOIP_DENY_IPS GEOIP_COUNTRIES_ALLOW)
-MANAGED_CHAINS=(TSPUBLOCK GOVBLOCK GEOIP_DROP RKN_GEOIP_HOOK RKN_DENY RKN_PROTECT TSPUBLOCK6 GOVBLOCK6)
-MANAGED_IPSETS_V6=(TSPUIPS6 GOVIPS6)
+MANAGED_IPSETS_V6=(TSPUIPS6 GOVIPS6 GEOIP_ALLOW_IPS6 GEOIP_DENY_IPS6 GEOIP_COUNTRIES_ALLOW6)
+MANAGED_CHAINS=(TSPUBLOCK GOVBLOCK GEOIP_DROP RKN_GEOIP_HOOK RKN_DENY RKN_PROTECT)
+MANAGED_CHAINS_V6=(TSPUBLOCK6 GOVBLOCK6 RKN_GEOIP_HOOK6 GEOIP_DROP RKN_DENY RKN_PROTECT)
 IPT_WAIT="5"
 
 RED='\033[0;31m'
@@ -308,15 +309,24 @@ manual_cleanup() {
     info "Выполняю аварийную очистку управляемых изменений..."
 
     local l3 chain cmd
+    local -a chains=()
     for l3 in 4 6; do
-        cmd=iptables
-        [[ "$l3" == "6" ]] && { command -v ip6tables >/dev/null 2>&1 || continue; cmd=ip6tables; }
-        remove_rule_all "$l3" INPUT -j TSPUBLOCK || true
-        remove_rule_all "$l3" INPUT -j GOVBLOCK || true
-        remove_rule_all "$l3" INPUT -j TSPUBLOCK6 || true
-        remove_rule_all "$l3" INPUT -j GOVBLOCK6 || true
-        remove_rule_all "$l3" INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK || true
-        for chain in "${MANAGED_CHAINS[@]}"; do
+        if [[ "$l3" == "6" ]]; then
+            command -v ip6tables >/dev/null 2>&1 || continue
+            cmd=ip6tables
+            chains=("${MANAGED_CHAINS_V6[@]}")
+            remove_rule_all 6 INPUT -j TSPUBLOCK6 || true
+            remove_rule_all 6 INPUT -j GOVBLOCK6 || true
+            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK6 || true
+            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK || true
+        else
+            cmd=iptables
+            chains=("${MANAGED_CHAINS[@]}")
+            remove_rule_all 4 INPUT -j TSPUBLOCK || true
+            remove_rule_all 4 INPUT -j GOVBLOCK || true
+            remove_rule_all 4 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK || true
+        fi
+        for chain in "${chains[@]}"; do
             "$cmd" -w "$IPT_WAIT" -F "$chain" >/dev/null 2>&1 || true
             "$cmd" -w "$IPT_WAIT" -X "$chain" >/dev/null 2>&1 || true
         done
