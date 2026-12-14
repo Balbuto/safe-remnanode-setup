@@ -112,11 +112,11 @@ sudo bash ./safe-remnanode-setup.sh
 
 Для трёх транспортов на одной ноде активируйте три inbound в **одном Config Profile** панели. Установщик не редактирует профиль. Для действующего деплоя используйте `node-transports` без пересоздания контейнеров; `node-check-ports` диагностирует слушатели. См. [порядок миграции](MIGRATION.md#три-транспорта-на-одной-ноде-10).
 
-## 🧩 Модуль C — RKN Watcher 3.2.1
+## 🧩 Модуль C — RKN Watcher 3.2.2
 
 Встроен проверенный комплект из [`3c88c27a6518`](https://github.com/Balbuto/RKN-Watcher/tree/3c88c27a65181a93921a21b2d8a28f2292df1e03): штатный установщик, 8 shell-модулей и Python-хелперы. `protect` берёт код из текущего локального файла, не скачивая исполняемый код из `main`. Сами списки обновляются по сети, как и раньше.
 
-В 3.2.1 доступны IPv6 для списков разрешённых и запрещённых IP/CIDR, выбор бэкенда netfilter (`auto`, `nft`, `legacy`), проверка nftables, `doctor`, `metrics` и снимки состояния. `protect-update` обновляет списки, **а не версию программы**. Перед обновлением действующего Watcher см. [миграцию](MIGRATION.md#rkn-watcher-321-14).
+В 3.2.2 исправлены переходы на редиректы при загрузке TSPUBLOCK, порядок sanity-check до замены ipset, `strict`-политика для TCP/UDP, GeoIP-данные и цепочки IPv6, а также публикация снимков только после успешного сохранения. Сохранены IPv6 allow/deny IP/CIDR, выбор netfilter-бэкенда (`auto`, `nft`, `legacy`), `doctor` и `metrics`. `protect-update` обновляет списки, **а не версию программы**. Перед обновлением действующего Watcher см. [миграцию](MIGRATION.md#rkn-watcher-322).
 
 ## 🧩 Модуль D — Мульти-тесты
 
@@ -181,7 +181,7 @@ lib/
   common.sh, cli.sh, server.sh
   node.sh, firewall.sh, tls.sh, compose.sh, xray.sh, web.sh, diagnostics.sh
   rkn.sh                         # наша обёртка для RKN Watcher
-vendor/rkn-watcher/              # исходники закреплённого RKN 3.2.1 и его лицензия
+vendor/rkn-watcher/              # исправленная поставка RKN 3.2.2 на базе upstream 3.2.1
 tools/build_standalone.py         # воспроизводимая однофайловая сборка
 ```
 
