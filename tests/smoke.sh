@@ -571,6 +571,7 @@ echo 'PASS: uninstall keeps configuration on failed down and preserves shared re
     [[ -z $(find "$rejected" -mindepth 1 -print -quit) ]] || fail 'damaged bundle was extracted'
 )
 echo 'PASS: pinned RKN bundle loads, stages all helpers and rejects corruption'
+bash "$repo/tests/rkn-regression.sh"
 
 (
     RKN_INSTALL_DIR="$tmp/rkn-migration/opt"
