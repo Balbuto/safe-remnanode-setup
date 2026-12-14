@@ -1,21 +1,76 @@
 #!/usr/bin/env bash
 # Снапшоты правил и ipset, откат, ротация по возрасту и количеству.
 
-snapshot_state() {
-    ensure_dirs
-    local stamp dir
+_snapshot_state_locked() {
+    ensure_dirs || { error "Не удалось подготовить каталог снимков"; return 1; }
+    local stamp dir tmp last_tmp save_tool
     stamp=$(date '+%Y%m%d-%H%M%S')
+    [[ "$stamp" =~ ^[0-9]{8}-[0-9]{6}$ ]] || { error "Не удалось получить метку снимка"; return 1; }
     dir="$SNAPSHOT_DIR/$stamp"
-    mkdir -p "$dir"
-    "$(_netfilter_tool iptables -save)" > "$dir/rules.v4" 2>/dev/null || true
-    if has_ip6tables; then
-        "$(_netfilter_tool ip6tables -save)" > "$dir/rules.v6" 2>/dev/null || true
+    # Snapshot names are public CLI identifiers with one-second precision.
+    # Serialize writers and wait for the next second rather than overwrite a snapshot.
+    while [[ -e "$dir" ]]; do
+        sleep 1
+        stamp=$(date '+%Y%m%d-%H%M%S')
+        dir="$SNAPSHOT_DIR/$stamp"
+    done
+    tmp=$(mktemp -d "$SNAPSHOT_DIR/.${stamp}.XXXXXX") || {
+        error "Не удалось создать временный каталог снимка"
+        return 1
+    }
+    last_tmp=$(mktemp "$SNAPSHOT_DIR/.LAST.XXXXXX") || {
+        rm -rf -- "$tmp"
+        error "Не удалось подготовить указатель последнего снимка"
+        return 1
+    }
+    printf '%s\n' "$stamp" > "$last_tmp" || {
+        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
+        error "Не удалось записать метку снимка"
+        return 1
+    }
+
+    save_tool=$(_netfilter_tool iptables -save) || save_tool=""
+    if [[ -z "$save_tool" ]] || ! "$save_tool" > "$tmp/rules.v4" 2>/dev/null || [[ ! -s "$tmp/rules.v4" ]]; then
+        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
+        log_action "snapshot failed: IPv4 rules save"
+        error "Не удалось сохранить IPv4-правила; снимок не создан"
+        return 1
     fi
-    ipset save > "$dir/sets" 2>/dev/null || true
-    printf '%s\n' "$stamp" > "$SNAPSHOT_DIR/LAST"
+    if has_ip6tables; then
+        save_tool=$(_netfilter_tool ip6tables -save) || save_tool=""
+        if [[ -z "$save_tool" ]] || ! "$save_tool" > "$tmp/rules.v6" 2>/dev/null || [[ ! -s "$tmp/rules.v6" ]]; then
+            rm -rf -- "$tmp"; rm -f -- "$last_tmp"
+            log_action "snapshot failed: IPv6 rules save"
+            error "Не удалось сохранить IPv6-правила; снимок не создан"
+            return 1
+        fi
+    fi
+    if ! ipset save > "$tmp/sets" 2>/dev/null; then
+        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
+        log_action "snapshot failed: ipset save"
+        error "Не удалось сохранить ipset; снимок не создан"
+        return 1
+    fi
+
+    if ! mv -T -- "$tmp" "$dir"; then
+        rm -rf -- "$tmp"; rm -f -- "$last_tmp"
+        log_action "snapshot failed: publish"
+        error "Не удалось опубликовать снимок"
+        return 1
+    fi
+    if ! mv -f -- "$last_tmp" "$SNAPSHOT_DIR/LAST"; then
+        rm -f -- "$last_tmp"
+        log_action "snapshot created without LAST update: $stamp"
+        error "Снимок создан ($stamp), но не удалось обновить LAST"
+        return 1
+    fi
     _prune_snapshots
     log_action "snapshot created: $stamp"
     printf '%s\n' "$stamp"
+}
+
+snapshot_state() {
+    with_lock "$SNAPSHOT_LOCK_FILE" _snapshot_state_locked
 }
 
 # Сколько последних снапшотов хранить и сколько дней держать остальные.

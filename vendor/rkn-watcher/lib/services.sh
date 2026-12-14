@@ -234,17 +234,26 @@ install_or_upgrade() {
 }
 
 remove_managed_firewall() {
-    local l3 chain set_name
+    local l3 chain set_name cmd
+    local -a chains=()
     for l3 in 4 6; do
-        [[ "$l3" == "6" ]] && ! has_ip6tables && continue
-        remove_rule_all "$l3" INPUT -j TSPUBLOCK
-        remove_rule_all "$l3" INPUT -j GOVBLOCK
-        remove_rule_all "$l3" INPUT -j TSPUBLOCK6
-        remove_rule_all "$l3" INPUT -j GOVBLOCK6
-        remove_rule_all "$l3" INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK
-        for chain in "${MANAGED_CHAINS[@]}" TSPUBLOCK6 GOVBLOCK6; do
-            local cmd
-            case "$l3" in 6) cmd=ipt6 ;; *) cmd=ipt ;; esac
+        if [[ "$l3" == "6" ]]; then
+            has_ip6tables || continue
+            cmd=ipt6
+            chains=("${MANAGED_CHAINS_V6[@]}")
+            remove_rule_all 6 INPUT -j TSPUBLOCK6
+            remove_rule_all 6 INPUT -j GOVBLOCK6
+            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK6
+            # Remove the pre-fix target too, but only when it carries our marker.
+            remove_rule_all 6 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK
+        else
+            cmd=ipt
+            chains=("${MANAGED_CHAINS[@]}")
+            remove_rule_all 4 INPUT -j TSPUBLOCK
+            remove_rule_all 4 INPUT -j GOVBLOCK
+            remove_rule_all 4 INPUT -m comment --comment rkn-watcher-geoip-hook -j RKN_GEOIP_HOOK
+        fi
+        for chain in "${chains[@]}"; do
             "$cmd" -F "$chain" >/dev/null 2>&1 || true
             "$cmd" -X "$chain" >/dev/null 2>&1 || true
         done

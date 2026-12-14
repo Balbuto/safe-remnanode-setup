@@ -102,31 +102,35 @@ replace_ipset_from_file() {
 }
 
 fetch_url() {
-    local url=$1 out=$2
-    local hint=""
-    # Условный GET: если источник не изменился, curl вернёт 304 и файл не тронется.
-    if [[ -f "$out" ]]; then
-        hint=$(mktemp)
-        curl -fsS -w '%{http_code}' -z "$out" --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
-            -o "$out.new" "$url" > "$hint" 2>/dev/null || {
-            local code
-            code=$(cat "$hint" 2>/dev/null || echo 000)
-            rm -f "$hint" "$out.new"
-            if [[ "$code" == "304" ]]; then
+    local url=$1 out=$2 tmp code
+    # Download to a sibling temp file: failures and empty/304 bodies must never
+    # truncate the last known-good cache. -L is required for the configured TSPU URL.
+    tmp=$(mktemp "${out}.new.XXXXXX") || return 1
+    if code=$(curl -fsSL -w '%{http_code}' --connect-timeout 10 --max-time 60 \
+        --retry 3 --retry-delay 2 -o "$tmp" "$url" 2>/dev/null); then
+        if [[ "$code" == "304" && -s "$out" ]]; then
+            rm -f -- "$tmp" "${out}.err"
+            return 0
+        fi
+        if [[ "$code" =~ ^2[0-9]{2}$ && -s "$tmp" ]]; then
+            if mv -f -- "$tmp" "$out"; then
+                rm -f -- "${out}.err"
                 return 0
             fi
-            printf 'HTTP %s' "$code" >> "${out}.err"
-            return 1
-        }
-        rm -f "$hint"
-        if [[ -s "$out.new" ]]; then
-            mv "$out.new" "$out"
+            code="${code:-000} (cache replace failed)"
         else
-            rm -f "$out.new"
+            code="${code:-000} (empty or unsuccessful response)"
         fi
-        return 0
+    else
+        if [[ "${code:-}" == "304" && -s "$out" ]]; then
+            rm -f -- "$tmp" "${out}.err"
+            return 0
+        fi
+        code=${code:-000}
     fi
-    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 "$url" -o "$out"
+    rm -f -- "$tmp"
+    printf 'HTTP %s\n' "$code" > "${out}.err"
+    return 1
 }
 
 # Защита от «схлопывания» источника: слишком маленький или подозрительно
@@ -159,11 +163,10 @@ list_is_sane() {
 }
 
 update_tspublock_list() {
-    local raw v4 count6 sanity
+    local raw v4 count count6 sanity
     raw="$LIST_CACHE_DIR/tspu.raw"
     v4=$(mktemp)
     ensure_dirs
-    : > "$raw"
 
     if ! fetch_url "$TSPU_URL" "$raw"; then
         local err=""
@@ -180,11 +183,7 @@ update_tspublock_list() {
     fi
 
     sanitize_tspu_file "$raw" "$v4"
-    if ! count=$(replace_ipset_from_file TSPUIPS hash:net 2000000 "$v4"); then
-        rm -f "$v4" "${v4}.v6"
-        return 1
-    fi
-
+    count=$(awk 'END {print NR + 0}' "$v4")
     sanity=$(list_is_sane TSPUIPS "$count" "$STATE_DIR/tspu_count.txt") || {
         log_update "ERROR: TSPUBLOCK sanity check failed ($sanity): new=$count old=$(cat "$STATE_DIR/tspu_count.txt" 2>/dev/null || echo 0)"
         error "TSPUBLOCK: список изменился подозрительно (новых записей $count). Старый набор сохранён."
@@ -192,6 +191,10 @@ update_tspublock_list() {
         rm -f "$v4" "${v4}.v6"
         return 1
     }
+    if ! count=$(replace_ipset_from_file TSPUIPS hash:net 2000000 "$v4"); then
+        rm -f "$v4" "${v4}.v6"
+        return 1
+    fi
 
     count6=0
     if [[ -s "${v4}.v6" ]] && has_ip6tables; then
@@ -210,7 +213,6 @@ update_govips_list() {
     raw="$LIST_CACHE_DIR/gov.raw"
     v4=$(mktemp)
     ensure_dirs
-    : > "$raw"
 
     if ! fetch_url "$GOV_URL" "$raw"; then
         local err=""
@@ -227,17 +229,17 @@ update_govips_list() {
     fi
 
     sanitize_gov_file "$raw" "$v4"
-    if ! count=$(replace_ipset_from_file GOVIPS hash:net 2000000 "$v4"); then
-        rm -f "$v4" "${v4}.v6"
-        return 1
-    fi
-
+    count=$(awk 'END {print NR + 0}' "$v4")
     sanity=$(list_is_sane GOVIPS "$count" "$STATE_DIR/gov_count.txt") || {
         log_update "ERROR: GOVIPS sanity check failed ($sanity): new=$count old=$(cat "$STATE_DIR/gov_count.txt" 2>/dev/null || echo 0)"
         error "GOVIPS: список изменился подозрительно (новых записей $count). Старый набор сохранён."
         rm -f "$v4" "${v4}.v6"
         return 1
     }
+    if ! count=$(replace_ipset_from_file GOVIPS hash:net 2000000 "$v4"); then
+        rm -f "$v4" "${v4}.v6"
+        return 1
+    fi
 
     count6=0
     if [[ -s "${v4}.v6" ]] && has_ip6tables; then
